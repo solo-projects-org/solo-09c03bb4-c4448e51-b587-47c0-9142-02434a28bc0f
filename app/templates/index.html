@@ -1,12 +1,16 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="card">
-  <h2 style="margin-top:0">最新汇总{% if version %}（版本 v{{ version["id"] }}）{% endif %}</h2>
+<div class="card" id="latest-card" data-version="{{ version['id'] if version else '' }}">
+  <h2 style="margin-top:0">最新汇总{% if version %}（版本 <span id="latest-vid">v{{ version["id"] }}</span>）{% endif %}</h2>
   {% if version %}
   <p class="muted">
-    发布时间 {{ version["created_at"] }} ｜ 触发：{{ "考点报送" if version["trigger_type"] == "submission" else "更换对照表" }}
-    ｜ <a href="/versions/{{ version['id'] }}">查看详情</a>
-    ｜ <a href="/versions/{{ version['id'] }}/download">下载本版汇总 CSV</a>
+    发布时间 <span id="latest-time">{{ version["created_at"] }}</span> ｜ 触发：<span id="latest-trigger">{{ "考点报送" if version["trigger_type"] == "submission" else "更换对照表" }}</span>
+    ｜ <a id="latest-detail" href="/versions/{{ version['id'] }}">查看详情</a>
+    ｜ <a id="latest-download" href="/versions/{{ version['id'] }}/download">下载本版汇总 CSV</a>
+    <span id="new-version-hint" class="warn-inline" style="display:none;margin-left:10px">
+      已有更新版本 <strong id="new-version-vid"></strong> 发布；下方查询结果仍锁定在查询时的版本。
+      <button type="button" id="goto-latest" class="mini-btn">查看最新版</button>
+    </span>
   </p>
   {% else %}
   <p>还没有任何版本。请先<a href="/upload/mapping">上传对照表</a>，再由考点报送数据。</p>
@@ -24,38 +28,30 @@
 </div>
 {% endif %}
 
-{% if rows %}
-<div class="card">
+<div class="card" id="query-card" data-version="{{ version['id'] if version else '' }}">
+  <h3 style="margin-top:0">按题库题号按需查询</h3>
+  <p class="muted">
+    教研员输入题库题号后才加载作答人数：后端只读取<strong>该题的汇总记录</strong>与<strong>本版卷型清单</strong>，
+    不解析整版 CSV。结果保留该版汇总中无人作答的选项；新增卷型只覆盖少数题时，其余题也会显示新卷型的 0 人列。
+    表格中的选项、人数、卷型列与下载链接始终对应<strong>同一个已发布版本</strong>；查题期间若有报送或换表继续发布，
+    可按提示切换到新版，当前结果不会被改写。
+  </p>
   <div class="row">
-    <label>按题库题号筛选：<input id="q" placeholder="如 3"></label>
-    <span class="muted">共 {{ rows|length - 1 }} 行（题库题号 × 选项）</span>
+    <label>题库题号：<input id="q" name="bank_qno" placeholder="如 3" autocomplete="off" size="8"></label>
+    <button id="query-btn" type="button">查询该题</button>
+    <span class="muted" id="query-status"></span>
   </div>
-  <table id="t">
-    <thead>
-      <tr>
-        {% for h in rows[0] %}
-        <th>{{ {"bank_qno": "题库题号", "bank_option": "题库选项", "total_count": "作答总人数"}.get(h, h.replace("_count", "") + " 人数") }}</th>
-        {% endfor %}
-      </tr>
-    </thead>
-    <tbody>
-      {% for r in rows[1:] %}
-      <tr data-bq="{{ r[0] }}">
-        {% for c in r %}<td>{{ c }}</td>{% endfor %}
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="row">
+    <span class="muted">快捷题号：</span>
+    {% for qn in ["1", "2", "3", "4", "5"] %}
+    <button type="button" class="mini-btn quick-q" data-quick-q="{{ qn }}">{{ qn }}</button>
+    {% endfor %}
+    <span class="muted">样例库为题库 1–5；自定义库请直接输入实际题库题号。</span>
+  </div>
+  <div id="result">
+    <p class="muted">尚未查询：输入题库题号并点击「查询该题」（或在输入框按回车）后，才会向服务器取数。</p>
+  </div>
 </div>
-<script>
-document.getElementById('q').addEventListener('input', function (e) {
-  const v = e.target.value.trim();
-  document.querySelectorAll('#t tbody tr').forEach(function (tr) {
-    tr.style.display = (!v || tr.dataset.bq === v) ? '' : 'none';
-  });
-});
-</script>
-{% endif %}
 
 {% if states %}
 <div class="card">
@@ -74,4 +70,5 @@ document.getElementById('q').addEventListener('input', function (e) {
   </table>
 </div>
 {% endif %}
+<script src="{{ url_for('static', filename='query.js') }}"></script>
 {% endblock %}

@@ -27,6 +27,10 @@ class ValidationError(Exception):
         super().__init__("; ".join(self.errors[:5]))
 
 
+class QuestionRecordWriteError(RuntimeError):
+    """题级查询记录写入失败：发布事务必须整体回滚，本次新版不生效。"""
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -255,10 +259,20 @@ def _sort_key(value):
 
 
 def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
-                            trigger_type, trigger_detail):
+                            trigger_type, trigger_detail,
+                            fault_question_records=False):
     """写入某卷型最新贡献，并以“各卷型当前状态”发布一个新版本快照。
 
     须在写事务内调用（事务很短，全局串行）。返回新版本号。
+
+    同一事务内还会落盘按需查题所需的两份窄数据：
+    - version_paper_types：本版卷型清单（顺序与 CSV 表头一致）；
+    - question_records：每道题库题号一条汇总记录，包含该题在本版汇总中的
+      全部题库选项（无人作答记 0）以及每个卷型列的人数——新增卷型只覆盖
+      少数题时，其余题的记录里照样带新卷型的 0 列。
+    若 question_records 写入失败（含故障注入），异常向上抛出，由调用方
+    回滚整个事务：versions 行也不会留下，本次新版不生效，查题仍命中上一版。
+    记录按新 version_id 插入，永不 UPDATE/DELETE 历史版本的记录。
     """
     contrib_list = [
         [bq, bo, c]
@@ -295,7 +309,7 @@ def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
     ):
         universe.add((r["bank_qno"], r["bank_option"]))
     paper_types = [s["paper_type"] for s in states]
-    per_pt, totals, meta, all_warnings = {}, {}, {}, []
+    per_pt, meta, all_warnings = {}, {}, []
     for s in states:
         pt_contrib = {}
         for bq, bo, c in json.loads(s["contribution_json"]):
@@ -308,16 +322,23 @@ def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
         }
         for w in json.loads(s["warnings_json"]):
             all_warnings.append({"paper_type": s["paper_type"], **w})
-    for (bq, bo), c in sum((list(p.items()) for p in per_pt.values()), []):
-        totals[(bq, bo)] = totals.get((bq, bo), 0) + c
+    totals = {}
+    for pt in paper_types:
+        for (bq, bo), c in per_pt[pt].items():
+            totals[(bq, bo)] = totals.get((bq, bo), 0) + c
 
+    ordered_pairs = sorted(
+        universe, key=lambda k: (_sort_key(k[0]), _sort_key(k[1]))
+    )
+
+    # 1) 版本 CSV 快照（口径与历史完全一致，下载接口仍直接取它）。
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(
         ["bank_qno", "bank_option", "total_count"]
         + [f"{pt}_count" for pt in paper_types]
     )
-    for bq, bo in sorted(universe, key=lambda k: (_sort_key(k[0]), _sort_key(k[1]))):
+    for bq, bo in ordered_pairs:
         writer.writerow(
             [bq, bo, totals.get((bq, bo), 0)]
             + [per_pt[pt].get((bq, bo), 0) for pt in paper_types]
@@ -334,4 +355,177 @@ def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
             json.dumps(all_warnings, ensure_ascii=False),
         ),
     )
-    return cur.lastrowid
+    vid = cur.lastrowid
+
+    # 2) 本版卷型清单（顺序与 CSV 表头一致）。
+    conn.executemany(
+        "INSERT INTO version_paper_types"
+        " (version_id, paper_type, ordinal, mapping_version_id)"
+        " VALUES (?, ?, ?, ?)",
+        [
+            (vid, pt, ordinal, meta.get(pt, {}).get("mapping_version_id"))
+            for ordinal, pt in enumerate(paper_types)
+        ],
+    )
+
+    # 3) 每题一条汇总记录：保留该版全部选项与全部卷型列（缺省 0）。
+    options_by_qno = {}
+    for bq, bo in ordered_pairs:
+        options_by_qno.setdefault(bq, []).append(
+            {
+                "bank_option": bo,
+                "total_count": totals.get((bq, bo), 0),
+                "counts": {pt: per_pt[pt].get((bq, bo), 0) for pt in paper_types},
+            }
+        )
+    if fault_question_records:
+        # 演示/测试钩子：模拟查询记录存储写入失败。此处抛出后由路由回滚整笔发布。
+        raise QuestionRecordWriteError(
+            "模拟故障：题级查询记录（question_records）写入失败，发布事务回滚"
+        )
+    conn.executemany(
+        "INSERT INTO question_records (version_id, bank_qno, payload_json)"
+        " VALUES (?, ?, ?)",
+        [
+            (
+                vid,
+                bq,
+                json.dumps(
+                    {"bank_qno": bq, "options": options_by_qno[bq]},
+                    ensure_ascii=False,
+                ),
+            )
+            for bq in sorted(options_by_qno, key=_sort_key)
+        ],
+    )
+    return vid
+
+
+# ---------------------------------------------------------------- 按需查题
+
+def latest_version_id(conn):
+    row = conn.execute("SELECT MAX(id) AS mid FROM versions").fetchone()
+    return row["mid"] if row is not None and row["mid"] is not None else None
+
+
+def get_version_row(conn, version_id):
+    """查题路径只取版本元信息；刻意不 SELECT csv_text（免读整版 CSV）。"""
+    return conn.execute(
+        "SELECT id, created_at, trigger_type, trigger_detail, warnings_json"
+        " FROM versions WHERE id = ?",
+        (version_id,),
+    ).fetchone()
+
+
+def get_version_paper_types(conn, version_id):
+    """本版卷型清单（按发布时列序）。"""
+    return [
+        r["paper_type"]
+        for r in conn.execute(
+            "SELECT paper_type FROM version_paper_types"
+            " WHERE version_id = ? ORDER BY ordinal, paper_type",
+            (version_id,),
+        )
+    ]
+
+
+def get_question_record(conn, version_id, bank_qno):
+    """只读该题的汇总记录（单行 JSON）；不触碰 versions.csv_text。"""
+    row = conn.execute(
+        "SELECT payload_json FROM question_records"
+        " WHERE version_id = ? AND bank_qno = ?",
+        (version_id, bank_qno),
+    ).fetchone()
+    return json.loads(row["payload_json"]) if row is not None else None
+
+
+def query_question(conn, bank_qno, version_id=None):
+    """按需查一题的窄读取入口。
+
+    只做两类读取：该 (版本, 题库题号) 的 question_records 行，以及该版本的
+    version_paper_types 清单；不读取整版 CSV。version_id 为 None 时取最新版。
+    返回 None 表示版本不存在；record 为 None 表示该版汇总中没有这道题。
+    """
+    if version_id is None:
+        version_id = latest_version_id(conn)
+    if version_id is None:
+        return None
+    version = get_version_row(conn, version_id)
+    if version is None:
+        return None
+    return {
+        "version": version,
+        "paper_types": get_version_paper_types(conn, version_id),
+        "record": get_question_record(conn, version_id, bank_qno),
+        "latest_id": latest_version_id(conn),
+    }
+
+
+def backfill_version_records(conn):
+    """旧库直接升级：为缺少题级记录的历史版本按其原版 CSV 快照补建窄数据。
+
+    仅在应用启动时执行一次（幂等：已补建的版本跳过）。在线查题路径仍然只
+    读 question_records / version_paper_types，不读 CSV。返回补建的版本数。
+    """
+    missing = conn.execute(
+        "SELECT v.id, v.csv_text, v.meta_json FROM versions v"
+        " WHERE NOT EXISTS ("
+        "   SELECT 1 FROM version_paper_types vp WHERE vp.version_id = v.id"
+        " ) ORDER BY v.id"
+    ).fetchall()
+    for v in missing:
+        parsed = list(csv.reader(io.StringIO(v["csv_text"])))
+        if not parsed:
+            continue
+        header = parsed[0]
+        paper_types = [
+            h[: -len("_count")] if h.endswith("_count") else h
+            for h in header[3:]
+        ]
+        meta = json.loads(v["meta_json"] or "{}")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO version_paper_types"
+                " (version_id, paper_type, ordinal, mapping_version_id)"
+                " VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        v["id"],
+                        pt,
+                        ordinal,
+                        (meta.get(pt) or {}).get("mapping_version_id"),
+                    )
+                    for ordinal, pt in enumerate(paper_types)
+                ],
+            )
+            options_by_qno = {}
+            for rec in parsed[1:]:
+                bq, bo, total = rec[0], rec[1], int(rec[2])
+                counts = {
+                    pt: int(rec[3 + i]) if 3 + i < len(rec) else 0
+                    for i, pt in enumerate(paper_types)
+                }
+                options_by_qno.setdefault(bq, []).append(
+                    {"bank_option": bo, "total_count": total, "counts": counts}
+                )
+            conn.executemany(
+                "INSERT OR IGNORE INTO question_records (version_id, bank_qno, payload_json)"
+                " VALUES (?, ?, ?)",
+                [
+                    (
+                        v["id"],
+                        bq,
+                        json.dumps(
+                            {"bank_qno": bq, "options": options_by_qno[bq]},
+                            ensure_ascii=False,
+                        ),
+                    )
+                    for bq in sorted(options_by_qno, key=_sort_key)
+                ],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return len(missing)

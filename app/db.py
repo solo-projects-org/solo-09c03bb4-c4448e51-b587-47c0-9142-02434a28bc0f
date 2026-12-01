@@ -70,6 +70,35 @@ CREATE TABLE IF NOT EXISTS versions (
     meta_json      TEXT NOT NULL,
     warnings_json  TEXT NOT NULL DEFAULT '[]'
 );
+-- 每个已发布版本的“卷型列清单”（顺序与该版汇总 CSV 表头一致）。
+-- 按需查题时与该题记录一起读取，不再解析整版 CSV。
+CREATE TABLE IF NOT EXISTS version_paper_types (
+    version_id         INTEGER NOT NULL REFERENCES versions(id),
+    paper_type         TEXT NOT NULL,
+    ordinal            INTEGER NOT NULL,
+    mapping_version_id INTEGER,
+    PRIMARY KEY (version_id, paper_type)
+) WITHOUT ROWID;
+-- 每个已发布版本、每道题库题号一行“题级汇总记录”：
+-- payload_json = {"bank_qno":..,"options":[{"bank_option":..,"total_count":..,"counts":{卷型:人数}}]}
+-- 发布时在发布事务内一次性写入（含无人作答选项与新卷型的 0 列）；
+-- 记录按版本不可变：发布新版本只插入新 version_id 的行，绝不重写历史版本的查询记录。
+CREATE TABLE IF NOT EXISTS question_records (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id   INTEGER NOT NULL REFERENCES versions(id),
+    bank_qno     TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE (version_id, bank_qno)
+);
+-- 首页按需查题的访问留痕（仅追加；发布流程不读不写此表）。
+CREATE TABLE IF NOT EXISTS query_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id INTEGER NOT NULL,
+    bank_qno   TEXT NOT NULL,
+    queried_at TEXT NOT NULL,
+    user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_query_log_bank_qno ON query_log(bank_qno, id);
 """
 
 

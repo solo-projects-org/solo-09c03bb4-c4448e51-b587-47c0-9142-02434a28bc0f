@@ -7,6 +7,9 @@ services:
       APP_DB: /data/app.db
       # 演示“换表重算期间其他卷型补报可先发布”时，可放开下行人为拉长重算耗时：
       # MAPPING_RECOMPUTE_DELAY_SECONDS: "2"
+      # 自测“题级查询记录写入失败 -> 本次新版不生效、仍可查上一版”时设为 1
+      # （注意：开启后所有发布都会在写查询记录时回滚，仅用于故障演练）：
+      QUESTION_RECORD_WRITE_FAULT: "${QUESTION_RECORD_WRITE_FAULT:-0}"
     volumes:
       - appdata:/data
     restart: unless-stopped
